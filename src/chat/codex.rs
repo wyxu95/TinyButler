@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use chrono::Local;
 use codex_codes::{
     AsyncClient, ClientInfo, InitializeParams, Notification, ServerMessage, ThreadStartParams,
-    TurnStartParams, UserInput, protocol::methods, protocol_generated::types::ThreadResumeParams,
+    TurnStartParams, UserInput,
+    protocol::methods,
+    protocol_generated::types::{ThreadItem, ThreadResumeParams},
 };
 use tokio::process::Command;
 
@@ -235,6 +237,11 @@ impl ChatAgent for CodexChatAgent {
             }
             other => {
                 let event = message_to_chat_event(other, &mut self.current_turn_id);
+                if matches!(event, ChatEvent::Warning(_))
+                    && self.instruction_context == ChatInstructionContext::Telegram
+                {
+                    return Ok(Some(ChatEvent::Progress("Retrying request")));
+                }
                 if matches!(event, ChatEvent::Info(_))
                     && self.abort_requested
                     && self.current_turn_id.is_some()
@@ -311,6 +318,31 @@ fn message_to_chat_event(
     match message {
         ServerMessage::Notification(notification) => match notification {
             Notification::AgentMessageDelta(delta) => ChatEvent::AssistantDelta(delta.delta),
+            Notification::ItemStarted(started) => match started.item {
+                ThreadItem::Reasoning { .. } => ChatEvent::Progress("thinking"),
+                ThreadItem::CommandExecution { .. } => ChatEvent::Progress("Running command"),
+                ThreadItem::FileChange { .. } => ChatEvent::Progress("Editing files"),
+                ThreadItem::WebSearch { .. } => ChatEvent::Progress("Searching the web"),
+                ThreadItem::McpToolCall { .. }
+                | ThreadItem::DynamicToolCall { .. }
+                | ThreadItem::CollabAgentToolCall { .. } => ChatEvent::Progress("Using tool"),
+                ThreadItem::ContextCompaction { .. } => ChatEvent::Progress("Compacting context"),
+                _ => ChatEvent::Info(methods::ITEM_STARTED.to_string()),
+            },
+            Notification::ItemCompleted(done)
+                if matches!(
+                    done.item,
+                    ThreadItem::CommandExecution { .. }
+                        | ThreadItem::FileChange { .. }
+                        | ThreadItem::WebSearch { .. }
+                        | ThreadItem::McpToolCall { .. }
+                        | ThreadItem::DynamicToolCall { .. }
+                        | ThreadItem::CollabAgentToolCall { .. }
+                        | ThreadItem::ContextCompaction { .. }
+                ) =>
+            {
+                ChatEvent::Progress("thinking")
+            }
             Notification::CmdOutputDelta(delta) => ChatEvent::ToolDelta(delta.delta),
             Notification::ReasoningDelta(delta) => {
                 ChatEvent::ThinkingDelta(delta.delta.chars().count())
@@ -432,7 +464,10 @@ mod tests {
             codex_codes::Notification::from_envelope(methods::ITEM_STARTED, Some(params))
                 .expect("fileChange inProgress should decode");
 
-        assert!(matches!(notification, Notification::ItemStarted(_)));
+        assert_eq!(
+            message_to_chat_event(ServerMessage::Notification(notification), &mut None),
+            ChatEvent::Progress("Editing files")
+        );
     }
 
     #[test]

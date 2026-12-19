@@ -373,6 +373,8 @@ pub enum ChatEvent {
     AssistantDelta(String),
     /// Number of newly received thinking characters, with reasoning content omitted.
     ThinkingDelta(usize),
+    /// Public activity label, independent of tool arguments and private reasoning.
+    Progress(&'static str),
     /// Tool or command output delta that may be displayed separately.
     ToolDelta(String),
     /// Informational lifecycle event.
@@ -486,7 +488,7 @@ pub async fn connect_chat_agent(
 
 fn chat_bridge_instructions(context: ChatInstructionContext) -> String {
     let mut instructions = vec![
-        "Never expose hidden chain-of-thought, scratchpad text, or reasoning tags such as <think>, <thinking>, <thought>, or <final>. Send only the concise user-visible result.",
+        "Never expose hidden chain-of-thought, scratchpad text, or reasoning tags such as <think>, <thinking>, <thought>, or <final>. Keep user-facing text concise.",
         "For a current Linux desktop screenshot, use `/home/wenyuan/linux_dotfiles/skills/screenshot/scripts/take_screenshot.py --mode temp` when it exists.",
     ];
     match context {
@@ -503,6 +505,9 @@ fn chat_bridge_instructions(context: ChatInstructionContext) -> String {
             instructions.insert(
                 0,
                 "You are connected to the user through TinyButler's Telegram chat bridge.",
+            );
+            instructions.push(
+                "For longer tasks, give a brief user-visible progress update before starting work and at meaningful milestones. Keep the final answer concise.",
             );
             instructions.push(
                 "When the user asks for an image, screenshot, or generated artifact, create a local file and make it deliverable. Prefer calling `tinybutler telegram --attachment <path> --caption '<short caption>'` when you intentionally want to send it yourself.",

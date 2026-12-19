@@ -16,7 +16,7 @@ use serde_json::json;
 use telegram_markdown_v2::{UnsupportedTagsStrategy, convert_with_strategy};
 use tokio::fs;
 use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, sleep};
 use tracing::{info, warn};
 
@@ -31,6 +31,7 @@ use crate::scheduler::Scheduler;
 
 /// Telegram parse mode used by TinyButler-generated and CLI-authored messages.
 pub const TELEGRAM_PARSE_MODE: &str = "MarkdownV2";
+const CHAT_REFRESH_INTERVAL: Duration = Duration::from_millis(1200);
 const TELEGRAM_SESSION_PAGE_SIZE: usize = 5;
 const TELEGRAM_TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(4);
 
@@ -682,8 +683,10 @@ async fn handle_bare_chat_text(
         .clone()
         .context("active chat session has no session id")?;
 
-    let typing_indicator = TypingIndicator::start(config, chat_id).await;
-    set_check_reaction(config, chat_id, message_id).await.ok();
+    let (typing_indicator, _) = tokio::join!(
+        TypingIndicator::start(config, chat_id),
+        set_check_reaction(config, chat_id, message_id),
+    );
     mark_turn_started(config, format!("telegram:{message_id}")).await?;
     let (sender, receiver) = oneshot::channel();
     *abort_sender.lock().expect("abort mutex poisoned") = Some(sender);
@@ -1057,132 +1060,200 @@ async fn run_telegram_chat_turn(
         .code_agent_for_model(&runner)
         .with_context(|| format!("missing code_agents model {runner}"))?;
     let working_directory = chat_working_directory(&config);
-    let mut agent = connect_chat_agent(
-        runner.clone(),
-        agent_config,
-        Some(working_directory.clone()),
-        ChatInstructionContext::Telegram,
-    )
-    .await?;
-    if let Err(err) = agent.resume_session_for_turn(&session_id).await {
-        if codex_resume_missing_rollout(&err) {
-            agent.start_session().await?;
-        } else {
+    let (tx, mut rx) = mpsc::channel(128);
+    let mut messages = Vec::new();
+    let client = Client::new();
+    // Only an explicit abort can interrupt a pending SDK read. Telegram edits
+    // and timer ticks run in a separate future with a bounded event queue.
+    let read = async {
+        let mut agent = connect_chat_agent(
+            runner.clone(),
+            agent_config,
+            Some(working_directory.clone()),
+            ChatInstructionContext::Telegram,
+        )
+        .await?;
+        if let Err(err) = agent.resume_session_for_turn(&session_id).await {
+            if codex_resume_missing_rollout(&err) {
+                agent.start_session().await?;
+            } else {
+                return Err(err);
+            }
+        }
+        agent.send_turn(&text).await?;
+        tx.send(ChatEvent::Progress("Waiting for response")).await?;
+        let mut aborted = false;
+        loop {
+            tokio::select! {
+                _ = &mut abort_receiver, if !aborted => {
+                    aborted = true;
+                    crate::chat::mark_turn_aborting(&config).await?;
+                    agent.abort_turn().await?;
+                }
+                event = agent.next_event() => match event? {
+                    Some(ChatEvent::TurnCompleted) => break,
+                    Some(ChatEvent::TurnFailed(error)) => bail!("chat turn failed: {error}"),
+                    Some(ChatEvent::ApprovalRequired(request)) => bail!("chat turn requires unsupported approval: {request}"),
+                    None => bail!("chat agent closed"),
+                    Some(ChatEvent::Info(_) | ChatEvent::ToolDelta(_) | ChatEvent::Warning(_)) => {}
+                    Some(event) => tx.send(event).await?,
+                }
+            }
+        }
+        drop(tx);
+        Ok((agent.active_session(), aborted))
+    };
+    let mut progress = TelegramChatProgress::new();
+    let display = async {
+        update_chat_messages(&client, &config, &chat_id, &mut messages, progress.pages(0)).await?;
+        while let Some(pages) = progress.next_preview(&mut rx).await {
+            update_chat_messages(&client, &config, &chat_id, &mut messages, pages).await?;
+        }
+        Ok(())
+    };
+    let ((session, aborted), ()) = match tokio::try_join!(read, display) {
+        Ok(done) => done,
+        Err(err) => {
+            // The caller sends the error. Retire any pending activity label.
+            progress.activity = None;
+            let _ =
+                update_chat_messages(&client, &config, &chat_id, &mut messages, progress.pages(0))
+                    .await;
             return Err(err);
         }
-    }
-    agent.send_turn(&text).await?;
-
-    let placeholder = send_markdown_text_to_chat_with_id(&config, &chat_id, "thinking...").await?;
-
-    let mut assistant_output = String::new();
-    let mut tool_output = String::new();
-    let mut progress = TelegramChatProgress::default();
-    let mut refresh = tokio::time::interval(Duration::from_millis(1200));
-    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut aborted = false;
-    loop {
-        tokio::select! {
-            _ = &mut abort_receiver, if !aborted => {
-                aborted = true;
-                crate::chat::mark_turn_aborting(&config).await?;
-                if let Err(err) = agent.abort_turn().await {
-                    mark_turn_finished(&config, agent.active_session(), Some(format!("{err:#}"))).await?;
-                    return Err(err);
-                }
-            }
-            // Flush buffered output even when the agent pauses between deltas.
-            _ = refresh.tick() => {
-                if let Some(preview) = progress.next_preview(&assistant_output) {
-                    edit_or_send_markdown_v2(&config, &chat_id, placeholder, &preview).await?;
-                }
-            }
-            event = agent.next_event() => {
-                match event? {
-                    Some(ChatEvent::AssistantDelta(delta)) => {
-                        let first_delta = assistant_output.is_empty();
-                        assistant_output.push_str(&delta);
-                        if first_delta
-                            && let Some(preview) = progress.next_preview(&assistant_output)
-                        {
-                            edit_or_send_markdown_v2(&config, &chat_id, placeholder, &preview).await?;
-                            refresh.reset();
-                        }
-                    }
-                    Some(ChatEvent::ThinkingDelta(chars)) => {
-                        progress.thinking_chars += chars;
-                    }
-                    Some(ChatEvent::ToolDelta(delta)) => {
-                        tool_output.push_str(&delta);
-                    }
-                    Some(ChatEvent::Info(_)) => {}
-                    Some(ChatEvent::Warning(warning)) => {
-                        tool_output.push_str("\n[warning] ");
-                        tool_output.push_str(&warning);
-                    }
-                    Some(ChatEvent::ApprovalRequired(request)) => {
-                        let error = format!("chat turn requires unsupported approval: {request}");
-                        mark_turn_finished(&config, agent.active_session(), Some(error.clone())).await?;
-                        bail!("{error}");
-                    }
-                    Some(ChatEvent::TurnCompleted) => {
-                        let mut final_text = assistant_visible_text(&assistant_output);
-                        let mut attachment_paths =
-                            extract_outbound_attachment_paths(&assistant_output, &working_directory);
-                        final_text = remove_attachment_markers(&final_text).trim().to_string();
-                        extend_unique_paths(
-                            &mut attachment_paths,
-                            extract_plain_image_paths(&final_text, &working_directory),
-                        );
-                        if final_text.trim().is_empty() {
-                            if aborted {
-                                final_text = "Aborted".to_string();
-                            } else if attachment_paths.is_empty() {
-                                final_text = "(no output)".to_string();
-                            } else {
-                                final_text = "Sent attachment.".to_string();
-                            }
-                        }
-                        send_telegram_output(&config, &chat_id, placeholder, &final_text).await?;
-                        send_outbound_attachment_paths(&config, &chat_id, &attachment_paths, &final_text).await?;
-                        mark_turn_finished(&config, agent.active_session(), None).await?;
-                        return Ok(());
-                    }
-                    Some(ChatEvent::TurnFailed(error)) => {
-                        mark_turn_finished(&config, agent.active_session(), Some(error.clone())).await?;
-                        bail!("chat turn failed: {error}");
-                    }
-                    None => {
-                        mark_turn_finished(&config, agent.active_session(), Some("chat agent closed".to_string())).await?;
-                        bail!("chat agent closed");
-                    }
-                }
-            }
+    };
+    let assistant_output = progress.output;
+    let mut final_text = assistant_visible_text(&assistant_output);
+    let mut attachment_paths =
+        extract_outbound_attachment_paths(&assistant_output, &working_directory);
+    final_text = remove_attachment_markers(&final_text).trim().to_string();
+    extend_unique_paths(
+        &mut attachment_paths,
+        extract_plain_image_paths(&final_text, &working_directory),
+    );
+    if final_text.is_empty() {
+        final_text = if aborted {
+            "Aborted"
+        } else if attachment_paths.is_empty() {
+            "(no output)"
+        } else {
+            "Sent attachment."
         }
+        .to_string();
     }
+    update_chat_messages(
+        &client,
+        &config,
+        &chat_id,
+        &mut messages,
+        chunk_markdown_v2(&final_text, 3500),
+    )
+    .await?;
+    send_outbound_attachment_paths(&config, &chat_id, &attachment_paths, &final_text).await?;
+    mark_turn_finished(&config, session, None).await
 }
 
-/// Deduplicate timed previews and summarize thinking using character counts only.
-#[derive(Default)]
+/// Keep presentation state separate from the SDK reader and final answer.
 struct TelegramChatProgress {
+    output: String,
+    activity: Option<&'static str>,
     thinking_chars: usize,
-    last_preview: String,
+    start: tokio::time::Instant,
+    last_time: u64,
+    visible: bool,
+    refresh: tokio::time::Interval,
 }
 
 impl TelegramChatProgress {
-    fn next_preview(&mut self, assistant_output: &str) -> Option<String> {
-        let mut preview = telegram_output_preview(&assistant_visible_text(assistant_output));
-        if preview.trim().is_empty() && self.thinking_chars > 0 {
-            preview = telegram_output_preview(&format!(
-                "thinking{}",
-                ".".repeat(3 + self.thinking_chars / 100)
-            ));
+    fn new() -> Self {
+        Self {
+            output: String::new(),
+            activity: Some("Connecting"),
+            thinking_chars: 0,
+            start: tokio::time::Instant::now(),
+            last_time: 0,
+            visible: false,
+            refresh: tokio::time::interval_at(
+                tokio::time::Instant::now() + CHAT_REFRESH_INTERVAL,
+                CHAT_REFRESH_INTERVAL,
+            ),
         }
-        if preview.trim().is_empty() || preview == self.last_preview {
-            return None;
+    }
+
+    /// The first visible text bypasses throttling. Later edits include
+    /// buffered text even if the agent goes quiet between two events.
+    async fn next_preview(&mut self, rx: &mut mpsc::Receiver<ChatEvent>) -> Option<Vec<String>> {
+        let mut dirty = false;
+        loop {
+            tokio::select! {
+                event = rx.recv() => {
+                    let event = event?;
+                    let text = matches!(event, ChatEvent::AssistantDelta(_));
+                    self.update(event);
+                    dirty = true;
+                    if self.visible || !text || self.activity.is_some() { continue; }
+                }
+                _ = self.refresh.tick() => {}
+            }
+            let seconds = self.start.elapsed().as_secs() / 5 * 5;
+            if !dirty && (self.activity.is_none() || seconds == self.last_time) {
+                continue;
+            }
+            let pages = self.pages(seconds);
+            dirty = false;
+            self.last_time = seconds;
+            if !pages.is_empty() {
+                self.refresh.reset();
+                self.visible |= self.activity.is_none();
+                return Some(pages);
+            }
         }
-        self.last_preview = preview.clone();
-        Some(preview)
+    }
+
+    fn update(&mut self, event: ChatEvent) {
+        match event {
+            ChatEvent::AssistantDelta(delta) => {
+                self.output.push_str(&delta);
+                if !delta.trim().is_empty() {
+                    self.activity = None;
+                }
+            }
+            ChatEvent::Progress(activity) => self.activity = Some(activity),
+            ChatEvent::ThinkingDelta(chars) => {
+                self.thinking_chars += chars;
+                self.activity = Some("thinking");
+            }
+            _ => {}
+        }
+    }
+
+    fn pages(&self, seconds: u64) -> Vec<String> {
+        let text = remove_attachment_markers(&assistant_visible_text(&self.output));
+        let mut pages = if text.trim().is_empty() {
+            vec![]
+        } else {
+            chunk_markdown_v2(text.trim(), 3500)
+        };
+        if let Some(activity) = self.activity {
+            let dots = if activity == "thinking" {
+                (self.thinking_chars / 100).min(30)
+            } else {
+                0
+            };
+            let elapsed = if seconds == 0 {
+                String::new()
+            } else {
+                format!(" {seconds}s")
+            };
+            let label = render_markdown_v2(&format!("{activity}...{}{elapsed}", ".".repeat(dots)));
+            if let Some(last) = pages.last_mut() {
+                last.push_str("\n\n");
+                last.push_str(&label);
+            } else {
+                pages.push(label);
+            }
+        }
+        pages
     }
 }
 
@@ -1397,7 +1468,7 @@ fn classify_attachment(path: &Path) -> TelegramAttachment {
 async fn send_markdown_text_to_chat(config: &Config, chat_id: &str, text: &str) -> Result<()> {
     let mut chunks = chunk_markdown_v2(text, 3500).into_iter();
     if let Some(first) = chunks.next() {
-        send_markdown_v2_to_chat_with_id(config, chat_id, &first).await?;
+        send_markdown_v2_to_chat(config, chat_id, &first).await?;
     }
     for chunk in chunks {
         send_markdown_v2_to_chat(config, chat_id, &chunk).await?;
@@ -1405,32 +1476,18 @@ async fn send_markdown_text_to_chat(config: &Config, chat_id: &str, text: &str) 
     Ok(())
 }
 
-async fn send_markdown_text_to_chat_with_id(
-    config: &Config,
-    chat_id: &str,
-    text: &str,
-) -> Result<i64> {
-    let mut chunks = chunk_markdown_v2(text, 3500).into_iter();
-    let first = chunks.next().unwrap_or_default();
-    let message_id = send_markdown_v2_to_chat_with_id(config, chat_id, &first).await?;
-    for chunk in chunks {
-        send_markdown_v2_to_chat(config, chat_id, &chunk).await?;
-    }
-    Ok(message_id)
-}
-
 async fn send_markdown_v2_to_chat(config: &Config, chat_id: &str, text: &str) -> Result<()> {
-    send_markdown_v2_to_chat_with_id(config, chat_id, text)
+    send_markdown_v2_to_chat_with_id(&Client::new(), config, chat_id, text)
         .await
         .map(|_| ())
 }
 
 async fn send_markdown_v2_to_chat_with_id(
+    client: &Client,
     config: &Config,
     chat_id: &str,
     text: &str,
 ) -> Result<i64> {
-    let client = Client::new();
     let url = telegram_method_url(config, "sendMessage")?;
     let payload = json!({
         "chat_id": chat_id,
@@ -1450,12 +1507,12 @@ async fn send_markdown_v2_to_chat_with_id(
 }
 
 async fn edit_markdown_v2_to_chat(
+    client: &Client,
     config: &Config,
     chat_id: &str,
     message_id: i64,
     text: &str,
 ) -> Result<()> {
-    let client = Client::new();
     let url = telegram_method_url(config, "editMessageText")?;
     let payload = json!({
         "chat_id": chat_id,
@@ -1479,17 +1536,41 @@ async fn edit_markdown_v2_to_chat(
     ensure_success(response, "editMessageText").await
 }
 
-async fn edit_or_send_markdown_v2(
+/// Keep the same Telegram messages through previews and final rendering.
+/// Markdown reflow and a final block can change the number of pages.
+async fn update_chat_messages(
+    client: &Client,
     config: &Config,
     chat_id: &str,
-    message_id: i64,
-    text: &str,
+    messages: &mut Vec<(i64, String)>,
+    pages: Vec<String>,
 ) -> Result<()> {
-    if let Err(err) = edit_markdown_v2_to_chat(config, chat_id, message_id, text).await {
-        if telegram_message_not_modified(&err) {
-            return Ok(());
+    let count = pages.len();
+    for (index, page) in pages.into_iter().enumerate() {
+        if let Some((id, previous)) = messages.get_mut(index) {
+            if *previous == page {
+                continue;
+            }
+            if let Err(err) = edit_markdown_v2_to_chat(client, config, chat_id, *id, &page).await
+                && !telegram_message_not_modified(&err)
+            {
+                *id = send_markdown_v2_to_chat_with_id(client, config, chat_id, &page).await?;
+            }
+            *previous = page;
+        } else {
+            let id = send_markdown_v2_to_chat_with_id(client, config, chat_id, &page).await?;
+            messages.push((id, page));
         }
-        send_markdown_v2_to_chat(config, chat_id, text).await?;
+    }
+    for (id, _) in messages.drain(count..) {
+        let response = client
+            .post(telegram_method_url(config, "deleteMessage")?)
+            .json(&json!({"chat_id":chat_id,"message_id":id}))
+            .send()
+            .await;
+        if !response.is_ok_and(|r| r.status().is_success()) {
+            warn!("Failed to remove an obsolete Telegram chat preview");
+        }
     }
     Ok(())
 }
@@ -2050,29 +2131,6 @@ fn tag_name_boundary(value: &str, index: usize) -> bool {
         .unwrap_or(true)
 }
 
-async fn send_telegram_output(
-    config: &Config,
-    chat_id: &str,
-    first_message_id: i64,
-    text: &str,
-) -> Result<()> {
-    let chunks = chunk_markdown_v2(text, 3500);
-    if let Some(first) = chunks.first() {
-        edit_or_send_markdown_v2(config, chat_id, first_message_id, first).await?;
-    }
-    for chunk in chunks.into_iter().skip(1) {
-        send_markdown_v2_to_chat(config, chat_id, &chunk).await?;
-    }
-    Ok(())
-}
-
-fn telegram_output_preview(text: &str) -> String {
-    chunk_markdown_v2(text, 3500)
-        .into_iter()
-        .next()
-        .unwrap_or_default()
-}
-
 fn codex_resume_missing_rollout(err: &anyhow::Error) -> bool {
     format!("{err:#}").contains("no rollout found for thread id")
 }
@@ -2234,37 +2292,56 @@ fn longest_backtick_run(text: &str) -> usize {
 mod tests {
     use super::*;
 
-    #[test]
-    fn chat_progress_flushes_buffered_text_without_another_delta() {
-        let mut progress = TelegramChatProgress::default();
-        assert_eq!(progress.next_preview(""), None);
-        assert_eq!(
-            progress.next_preview("first chunk"),
-            Some("first chunk".to_string())
-        );
-        assert_eq!(progress.next_preview("first chunk"), None);
-        assert_eq!(
-            progress.next_preview("first chunk and more"),
-            Some("first chunk and more".to_string())
-        );
+    #[tokio::test]
+    async fn stream_flushes_visible_text_during_a_pause_and_continues_on_next_page() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut progress = TelegramChatProgress::new();
+        tx.send(ChatEvent::AssistantDelta(" \n".into()))
+            .await
+            .unwrap();
+        tx.send(ChatEvent::AssistantDelta("首".into()))
+            .await
+            .unwrap();
+        let first =
+            tokio::time::timeout(Duration::from_millis(500), progress.next_preview(&mut rx))
+                .await
+                .unwrap();
+        assert_eq!(first.unwrap(), ["首"]);
+        tx.send(ChatEvent::AssistantDelta("字".repeat(3500)))
+            .await
+            .unwrap();
+        let pages = tokio::time::timeout(Duration::from_secs(4), progress.next_preview(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[1], "字");
+        tx.send(ChatEvent::AssistantDelta("尾".into()))
+            .await
+            .unwrap();
+        let more = tokio::time::timeout(Duration::from_secs(4), progress.next_preview(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(more[0], pages[0]);
+        assert_eq!(more[1], "字尾");
     }
 
-    #[test]
-    fn chat_progress_counts_thinking_without_showing_reasoning() {
-        let mut progress = TelegramChatProgress::default();
-        progress.thinking_chars += 1;
-        assert_eq!(
-            progress.next_preview(""),
-            Some(r"thinking\.\.\.".to_string())
-        );
-        progress.thinking_chars += 99;
-        assert_eq!(
-            progress.next_preview(""),
-            Some(r"thinking\.\.\.\.".to_string())
-        );
-        assert_eq!(progress.next_preview("Answer"), Some("Answer".to_string()));
-        progress.thinking_chars += 100;
-        assert_eq!(progress.next_preview("Answer"), None);
+    #[tokio::test]
+    async fn chat_progress_preserves_text_and_hides_tool_output() {
+        let mut progress = TelegramChatProgress::new();
+        progress.update(ChatEvent::ThinkingDelta(100));
+        assert_eq!(progress.pages(0), [r"thinking\.\.\.\."]);
+        progress.update(ChatEvent::AssistantDelta(
+            "已开始\nATTACH:/tmp/private".into(),
+        ));
+        progress.update(ChatEvent::Progress("Running command"));
+        assert!(progress.pages(10)[0].contains("已开始"));
+        assert!(progress.pages(10)[0].contains("Running command"));
+        progress.update(ChatEvent::ToolDelta("secret".into()));
+        assert!(!progress.pages(10)[0].contains("secret"));
+        progress.update(ChatEvent::AssistantDelta("\n结束".into()));
+        assert_eq!(progress.pages(10), ["已开始\n结束"]);
     }
 
     fn test_sessions(count: usize) -> Vec<ChatSession> {

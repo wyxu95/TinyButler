@@ -212,6 +212,7 @@ impl AgyChatAgent {
                 }
                 Some(
                     ChatEvent::AssistantDelta(_)
+                    | ChatEvent::Progress(_)
                     | ChatEvent::ThinkingDelta(_)
                     | ChatEvent::ToolDelta(_)
                     | ChatEvent::Info(_)
@@ -326,6 +327,11 @@ impl ChatAgent for AgyChatAgent {
                     {
                         bail!("agy changed conversation id to {conversation_id}");
                     }
+                }
+                AgyOutputEvent::Chat(ChatEvent::ToolDelta(_) | ChatEvent::Warning(_))
+                    if self.instruction_context == ChatInstructionContext::Telegram =>
+                {
+                    return Ok(Some(ChatEvent::Progress("Processing tool result")));
                 }
                 AgyOutputEvent::Chat(event) => return Ok(Some(event)),
                 AgyOutputEvent::Result {
@@ -444,6 +450,15 @@ fn parse_step_update(value: &serde_json::Value) -> Result<AgyOutputEvent> {
             .map(|delta| AgyOutputEvent::Chat(ChatEvent::AssistantDelta(delta.to_string())))
             .unwrap_or(AgyOutputEvent::Ignored));
     }
+    if step_type == "tool" && state == "ACTIVE" {
+        let activity = match step.get("tool_name").and_then(serde_json::Value::as_str) {
+            Some("run_command") => "Running command",
+            Some("view_file") => "Reading file",
+            Some("search_web") => "Searching the web",
+            _ => "Using tool",
+        };
+        return Ok(AgyOutputEvent::Chat(ChatEvent::Progress(activity)));
+    }
     if step_type == "tool" && state == "DONE" {
         if let Some(output) = step
             .pointer("/tool_info/output")
@@ -461,6 +476,9 @@ fn parse_step_update(value: &serde_json::Value) -> Result<AgyOutputEvent> {
         {
             return Ok(AgyOutputEvent::Chat(ChatEvent::Warning(error.to_string())));
         }
+        return Ok(AgyOutputEvent::Chat(ChatEvent::Progress(
+            "Processing tool result",
+        )));
     }
     Ok(AgyOutputEvent::Ignored)
 }
@@ -538,6 +556,10 @@ mod tests {
 
     #[test]
     fn parses_agy_assistant_tool_and_result_events() {
+        assert_eq!(
+            parse_output_line(r#"{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_name":"run_command"}}"#).unwrap(),
+            AgyOutputEvent::Chat(ChatEvent::Progress("Running command"))
+        );
         assert_eq!(
             parse_output_line(r#"{"event":"init","conversation_id":"conversation-1","init":{}}"#)
                 .expect("init event"),
