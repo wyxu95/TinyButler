@@ -67,6 +67,8 @@ TinyButler should stream code-agent output back to Telegram as the model produce
 
 While the model is producing thinking output, Telegram should show `thinking...` and add one more dot for each additional 100 thinking characters received.
 
+The turn starts with a `thinking...` placeholder. The first assistant delta is displayed immediately. Further buffered assistant text and thinking progress are flushed on an independent 1.2-second timer, including when the agent pauses for a tool or further generation. Identical previews are sent once. Codex reasoning deltas contribute character counts to the thinking indicator; assistant text takes display priority as soon as it arrives. Agy provides assistant `text_delta` events; its current stream does not expose thinking deltas.
+
 Avoid one Telegram API call per token. If message edits fail, fall back to sending a new converted Markdown message through the shared Telegram delivery path.
 
 If a session is already busy, the MVP should reject a second user message with a clear busy response instead of queuing multiple turns.

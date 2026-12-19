@@ -212,6 +212,7 @@ impl AgyChatAgent {
                 }
                 Some(
                     ChatEvent::AssistantDelta(_)
+                    | ChatEvent::ThinkingDelta(_)
                     | ChatEvent::ToolDelta(_)
                     | ChatEvent::Info(_)
                     | ChatEvent::Warning(_),

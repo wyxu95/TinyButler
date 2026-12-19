@@ -6,7 +6,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
@@ -1074,11 +1073,13 @@ async fn run_telegram_chat_turn(
     }
     agent.send_turn(&text).await?;
 
-    let placeholder = send_markdown_text_to_chat_with_id(&config, &chat_id, "Working").await?;
+    let placeholder = send_markdown_text_to_chat_with_id(&config, &chat_id, "thinking...").await?;
 
     let mut assistant_output = String::new();
     let mut tool_output = String::new();
-    let mut last_edit = Instant::now();
+    let mut progress = TelegramChatProgress::default();
+    let mut refresh = tokio::time::interval(Duration::from_millis(1200));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut aborted = false;
     loop {
         tokio::select! {
@@ -1090,17 +1091,26 @@ async fn run_telegram_chat_turn(
                     return Err(err);
                 }
             }
+            // Flush buffered output even when the agent pauses between deltas.
+            _ = refresh.tick() => {
+                if let Some(preview) = progress.next_preview(&assistant_output) {
+                    edit_or_send_markdown_v2(&config, &chat_id, placeholder, &preview).await?;
+                }
+            }
             event = agent.next_event() => {
                 match event? {
                     Some(ChatEvent::AssistantDelta(delta)) => {
+                        let first_delta = assistant_output.is_empty();
                         assistant_output.push_str(&delta);
-                        if last_edit.elapsed() >= Duration::from_millis(1200) {
-                            let preview = telegram_output_preview(&assistant_visible_text(&assistant_output));
-                            if !preview.trim().is_empty() {
-                                edit_or_send_markdown_v2(&config, &chat_id, placeholder, &preview).await?;
-                            }
-                            last_edit = Instant::now();
+                        if first_delta
+                            && let Some(preview) = progress.next_preview(&assistant_output)
+                        {
+                            edit_or_send_markdown_v2(&config, &chat_id, placeholder, &preview).await?;
+                            refresh.reset();
                         }
+                    }
+                    Some(ChatEvent::ThinkingDelta(chars)) => {
+                        progress.thinking_chars += chars;
                     }
                     Some(ChatEvent::ToolDelta(delta)) => {
                         tool_output.push_str(&delta);
@@ -1149,6 +1159,30 @@ async fn run_telegram_chat_turn(
                 }
             }
         }
+    }
+}
+
+/// Deduplicate timed previews and summarize thinking using character counts only.
+#[derive(Default)]
+struct TelegramChatProgress {
+    thinking_chars: usize,
+    last_preview: String,
+}
+
+impl TelegramChatProgress {
+    fn next_preview(&mut self, assistant_output: &str) -> Option<String> {
+        let mut preview = telegram_output_preview(&assistant_visible_text(assistant_output));
+        if preview.trim().is_empty() && self.thinking_chars > 0 {
+            preview = telegram_output_preview(&format!(
+                "thinking{}",
+                ".".repeat(3 + self.thinking_chars / 100)
+            ));
+        }
+        if preview.trim().is_empty() || preview == self.last_preview {
+            return None;
+        }
+        self.last_preview = preview.clone();
+        Some(preview)
     }
 }
 
@@ -2199,6 +2233,39 @@ fn longest_backtick_run(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_progress_flushes_buffered_text_without_another_delta() {
+        let mut progress = TelegramChatProgress::default();
+        assert_eq!(progress.next_preview(""), None);
+        assert_eq!(
+            progress.next_preview("first chunk"),
+            Some("first chunk".to_string())
+        );
+        assert_eq!(progress.next_preview("first chunk"), None);
+        assert_eq!(
+            progress.next_preview("first chunk and more"),
+            Some("first chunk and more".to_string())
+        );
+    }
+
+    #[test]
+    fn chat_progress_counts_thinking_without_showing_reasoning() {
+        let mut progress = TelegramChatProgress::default();
+        progress.thinking_chars += 1;
+        assert_eq!(
+            progress.next_preview(""),
+            Some(r"thinking\.\.\.".to_string())
+        );
+        progress.thinking_chars += 99;
+        assert_eq!(
+            progress.next_preview(""),
+            Some(r"thinking\.\.\.\.".to_string())
+        );
+        assert_eq!(progress.next_preview("Answer"), Some("Answer".to_string()));
+        progress.thinking_chars += 100;
+        assert_eq!(progress.next_preview("Answer"), None);
+    }
 
     fn test_sessions(count: usize) -> Vec<ChatSession> {
         (0..count)

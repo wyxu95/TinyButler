@@ -690,7 +690,7 @@ async fn run_local_chat_turn(
                         print!("{delta}");
                         io::stdout().flush()?;
                     }
-                    Some(ChatEvent::Info(_)) => {}
+                    Some(ChatEvent::Info(_) | ChatEvent::ThinkingDelta(_)) => {}
                     Some(ChatEvent::Warning(warning)) => eprintln!("\n[warning] {warning}"),
                     Some(ChatEvent::ApprovalRequired(request)) => {
                         let error = format!("chat turn requires unsupported approval: {request}");

@@ -371,6 +371,8 @@ pub async fn mark_chat_inactive(config: &Config, error: String) -> Result<()> {
 pub enum ChatEvent {
     /// Assistant text delta suitable for user-facing display.
     AssistantDelta(String),
+    /// Number of newly received thinking characters, with reasoning content omitted.
+    ThinkingDelta(usize),
     /// Tool or command output delta that may be displayed separately.
     ToolDelta(String),
     /// Informational lifecycle event.

@@ -312,8 +312,12 @@ fn message_to_chat_event(
         ServerMessage::Notification(notification) => match notification {
             Notification::AgentMessageDelta(delta) => ChatEvent::AssistantDelta(delta.delta),
             Notification::CmdOutputDelta(delta) => ChatEvent::ToolDelta(delta.delta),
-            Notification::ReasoningDelta(delta) => ChatEvent::Info(delta.delta),
-            Notification::ReasoningTextDelta(delta) => ChatEvent::Info(delta.delta),
+            Notification::ReasoningDelta(delta) => {
+                ChatEvent::ThinkingDelta(delta.delta.chars().count())
+            }
+            Notification::ReasoningTextDelta(delta) => {
+                ChatEvent::ThinkingDelta(delta.delta.chars().count())
+            }
             Notification::TurnStarted(started) => {
                 *current_turn_id = Some(started.turn.id);
                 ChatEvent::Info("turn started".to_string())
