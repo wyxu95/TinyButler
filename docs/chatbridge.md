@@ -67,7 +67,7 @@ TinyButler should stream code-agent output back to Telegram as the model produce
 
 Telegram shows connection and waiting progress during startup. The bridge displays the current activity and elapsed time in five-second increments while waiting for text. Codex reports reasoning, tools and retries. Agy reports active tools. Tool labels contain only public activity names. Thinking progress uses character counts, adding one dot per 100 characters up to 30 additional dots.
 
-A dedicated reader passes events through a bounded channel. The first visible assistant text is displayed immediately. The display loop flushes pending text every 1.2 seconds, including during pauses. Long answers continue across messages. Each preview and the final answer reuse the message IDs, update changed pages and remove surplus preview pages when the answer shrinks.
+A dedicated reader passes events through a bounded channel. The first visible assistant text is displayed immediately. The display loop flushes pending text every 0.8 seconds, including during pauses. Long answers continue across messages. Each preview and the final answer reuse the message IDs, update changed pages and remove surplus preview pages when the answer shrinks.
 
 Avoid one Telegram API call per token. If message edits fail, fall back to sending a new converted Markdown message through the shared Telegram delivery path.
 

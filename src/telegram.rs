@@ -31,7 +31,7 @@ use crate::scheduler::Scheduler;
 
 /// Telegram parse mode used by TinyButler-generated and CLI-authored messages.
 pub const TELEGRAM_PARSE_MODE: &str = "MarkdownV2";
-const CHAT_REFRESH_INTERVAL: Duration = Duration::from_millis(1200);
+const CHAT_REFRESH_INTERVAL: Duration = Duration::from_millis(800);
 const TELEGRAM_SESSION_PAGE_SIZE: usize = 5;
 const TELEGRAM_TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(4);
 
